@@ -12,8 +12,9 @@
 #include <hyprland/src/managers/eventLoop/EventLoopTimer.hpp>
 #include <hyprland/src/desktop/state/ViewState.hpp>
 #include <hyprland/src/desktop/state/ViewHitTester.hpp>
-#include <hyprland/src/desktop/view/Window.hpp>
+#include <hyprland/src/desktop/view/window/Window.hpp>
 #include <hyprland/src/config/ConfigValue.hpp>
+#include <hyprland/src/ipc/s1/S1.hpp>
 
 #include <linux/input-event-codes.h>
 
@@ -145,7 +146,7 @@ namespace {
     Vector2D                  g_glideOrigin;  // cursor position at the last wheel click
     WP<CWLSurfaceResource>    g_glideSurface; // surface under the cursor at the last wheel click
     CHyprSignalListener       g_axisListener;
-    SP<SHyprCtlCommand>       g_ctlCommand;
+    SP<IPC::Socket1::SCommand> g_ctlCommand;
     // One drag gesture at a time. `armed` is "button down, still maybe a click",
     // `active` is "past the threshold, motion is being turned into scroll".
     struct {
@@ -585,8 +586,8 @@ namespace {
         if (!PWINDOW)
             return false;
         // any client sets its own class, so only its first MAX_CLASS_CHARS are matched (and cached)
-        const auto cls     = std::string_view(PWINDOW->m_class).substr(0, MAX_CLASS_CHARS);
-        const auto initial = std::string_view(PWINDOW->m_initialClass).substr(0, MAX_CLASS_CHARS);
+        const auto cls     = std::string_view(PWINDOW->metadata().appID()).substr(0, MAX_CLASS_CHARS);
+        const auto initial = std::string_view(PWINDOW->metadata().initialAppID()).substr(0, MAX_CLASS_CHARS);
         auto&      cache   = g_excludeCache;
         if (!cache.valid || cache.cls != cls || cache.initialClass != initial) {
             const auto excluded = [](std::string_view c) {
@@ -726,8 +727,8 @@ namespace {
         const auto PWINDOW = windowUnderCursor();
         if (!PWINDOW)
             return nullptr;
-        const auto cls     = std::string_view(PWINDOW->m_class).substr(0, MAX_CLASS_CHARS);
-        const auto initial = std::string_view(PWINDOW->m_initialClass).substr(0, MAX_CLASS_CHARS);
+        const auto cls     = std::string_view(PWINDOW->metadata().appID()).substr(0, MAX_CLASS_CHARS);
+        const auto initial = std::string_view(PWINDOW->metadata().initialAppID()).substr(0, MAX_CLASS_CHARS);
         if (g_profileCache.valid && g_profileCache.cls == cls && g_profileCache.initialClass == initial)
             return g_profileCache.hit;
         const SProfile* hit = nullptr;
@@ -757,7 +758,7 @@ namespace {
             return true;
 
         // modifier + wheel is used by binds (e.g. switching workspaces); keep it discrete
-        if (g_pInputManager->getModsFromAllKBs() != 0)
+        if (g_pInputManager->getModsFromAllKBs() != Input::HL_MODIFIER_NONE)
             return true;
 
         return isExcludedWindow();
@@ -884,7 +885,7 @@ namespace {
             if (!e.mouse || e.button != g_config.dragButton || g_drag.armed || g_drag.active)
                 return;
             // modifiers are binds, not a drag
-            if (g_pInputManager->getModsFromAllKBs() != 0 || isExcludedWindow())
+            if (g_pInputManager->getModsFromAllKBs() != Input::HL_MODIFIER_NONE || isExcludedWindow())
                 return;
 
             const auto pos = g_pInputManager->getMouseCoordsInternal();
@@ -1033,10 +1034,16 @@ namespace {
             g_pSeatManager->sendPointerFrame();
     }
 
-    std::string ctl(eHyprCtlOutputFormat, std::string args) {
-        std::istringstream in(args);
+    IPC::Socket1::SResponse ctl(const IPC::Socket1::SRequest& req) {
+        std::istringstream in(req.command);
         std::string        cmd, sub;
         in >> cmd >> sub;
+        // Socket1 keeps the command name in the string, but be lenient if a
+        // caller sends only the arguments.
+        if (cmd == "hymos")
+            in >> sub;
+        else
+            sub = cmd;
 
         if (sub == "reload") {
             const auto errors = loadConfig();
@@ -1082,7 +1089,7 @@ namespace {
             out += std::string{"loaded: "} + std::to_string(g_profiles.size()) + "\n";
             out += "effective: step=" + std::to_string(effStep()) + " duration=" + std::to_string(effDuration()) + " drag_ratio=" + std::to_string(effDragRatio()) + " curve=" + curve(effCurve()) + "\n";
             const auto PWINDOW = windowUnderCursor();
-            out += "window: " + (PWINDOW ? std::string{PWINDOW->m_class} : std::string{"<none>"}) + "\n";
+            out += "window: " + (PWINDOW ? std::string{PWINDOW->metadata().appID()} : std::string{"<none>"}) + "\n";
             return out;
         }
 
@@ -1172,9 +1179,13 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     g_axisListener    = Event::bus()->m_events.input.mouse.axis.listen([](IPointer::SAxisEvent e, Event::SCallbackInfo& info) { onAxis(e, info); });
     g_buttonListener  = Event::bus()->m_events.input.mouse.button.listen([](IPointer::SButtonEvent e, Event::SCallbackInfo& info) { onButton(e, info); });
     g_moveListener    = Event::bus()->m_events.input.mouse.move.listen([](Vector2D d, Event::SCallbackInfo& info) { onMove(d, info); });
-    g_ctlCommand      = HyprlandAPI::registerHyprCtlCommand(PHANDLE, SHyprCtlCommand{.name = "hymos", .exact = false, .fn = ctl});
+    g_ctlCommand      = HyprlandAPI::registerHyprCtlCommand(PHANDLE, IPC::Socket1::SCommand{
+            .name    = "hymos",
+            .match   = IPC::Socket1::COMMAND_MATCH_PREFIX,
+            .handler = ctl,
+        });
 
-    return {"hymos", "Mos-style smooth scrolling for mouse wheels, plus phone-like grab-and-drag", "TowhidMolla-Dev", "1.5.0"};
+    return {"hymos", "Mos-style smooth scrolling for mouse wheels, plus phone-like grab-and-drag", "TowhidMolla-Dev", "1.5.1"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
